@@ -452,6 +452,19 @@ func (pod *Pod) getSpec(task *types.Task) (*corev1.Pod, error) {
 	return &podSpec, nil
 }
 
+// stoppedPhase is a stopped task's pod phase, by Kubernetes' own rule for a pod whose containers have all ended: Succeeded
+// when every container ended with exit code 0, Failed when any ended with another code or with none (it never ran: an
+// image that could not be pulled, a task that failed to start). Every container of a task this provider registers is
+// essential (ECS's default), so any one of them ending stops the task.
+func stoppedPhase(task *types.Task) corev1.PodPhase {
+	for _, cntr := range task.Containers {
+		if cntr.ExitCode == nil || *cntr.ExitCode != 0 {
+			return corev1.PodFailed
+		}
+	}
+	return corev1.PodSucceeded
+}
+
 // GetStatus returns the status of a Kubernetes pod on Fargate.
 func (pod *Pod) getStatus(task *types.Task) corev1.PodStatus {
 	// Translate task status to pod phase.
@@ -465,7 +478,7 @@ func (pod *Pod) getStatus(task *types.Task) corev1.PodStatus {
 	case taskStatusRunning:
 		phase = corev1.PodRunning
 	case taskStatusStopped:
-		phase = corev1.PodSucceeded
+		phase = stoppedPhase(task)
 	}
 
 	// Set pod conditions based on task's last known status.
