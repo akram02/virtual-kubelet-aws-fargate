@@ -94,9 +94,15 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 
 	// Each emptyDir volume is a Fargate bind volume (a volume with a name and no host path), which the task's containers
 	// share. CheckPod has refused every other kind but the ServiceAccount token admission adds, whose mounts are left out.
+	// A memory-backed emptyDir is a tmpfs mount of the one container that mounts it, and no volume of the task.
 	emptyDirs := map[string]bool{}
+	memoryDirs := map[string]*resource.Quantity{} // each with its sizeLimit, if it has one
 	for _, volume := range pod.Spec.Volumes {
-		if volume.EmptyDir != nil {
+		switch {
+		case volume.EmptyDir == nil:
+		case volume.EmptyDir.Medium == corev1.StorageMediumMemory:
+			memoryDirs[volume.Name] = volume.EmptyDir.SizeLimit
+		default:
 			emptyDirs[volume.Name] = true
 			taskDef.Volumes = append(taskDef.Volumes, types.Volume{Name: aws.String(volume.Name)})
 		}
@@ -109,6 +115,9 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 			return nil, err
 		}
 		for _, mount := range containerSpec.VolumeMounts {
+			if limit, ok := memoryDirs[mount.Name]; ok {
+				cntr.addTmpfs(mount.MountPath, limit, mount.ReadOnly)
+			}
 			if emptyDirs[mount.Name] {
 				cntr.definition.MountPoints = append(cntr.definition.MountPoints, types.MountPoint{
 					SourceVolume:  aws.String(mount.Name),

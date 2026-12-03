@@ -15,8 +15,9 @@ const injectedTokenPrefix = "kube-api-access-"
 // the pod is refused rather than started without it. skipped names the volumes the pod runs without and its owner should be told of:
 // only the ServiceAccount token volume admission added, which every pod carries and ECS has no way to hold.
 //
-// ECS has one volume a pod's containers can share without storage of the customer's own: a bind volume, which an emptyDir is. It has
-// no ConfigMap or Secret volume; its `secrets` give environment variables from Secrets Manager or Parameter Store, not files.
+// ECS has one volume a pod's containers can share without storage of the customer's own: a bind volume, which an emptyDir is. A
+// memory-backed emptyDir is ECS's tmpfs mount, which is one container's own, so it can be mounted once. ECS has no ConfigMap or
+// Secret volume; its `secrets` give environment variables from Secrets Manager or Parameter Store, not files.
 func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 	// A sidecar (an init container that keeps running) has no ECS equivalent that Kubernetes' order would survive.
 	for _, c := range pod.Spec.InitContainers {
@@ -26,10 +27,16 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 	}
 
 	emptyDirs := map[string]bool{}
+	var memory []string
 	for _, volume := range pod.Spec.Volumes {
 		switch {
+		case volume.EmptyDir != nil && volume.EmptyDir.Medium != corev1.StorageMediumDefault && volume.EmptyDir.Medium != corev1.StorageMediumMemory:
+			return nil, fmt.Errorf("volume %q (emptyDir medium %s) is not supported on AWS Fargate", volume.Name, volume.EmptyDir.Medium)
 		case volume.EmptyDir != nil:
 			emptyDirs[volume.Name] = true
+			if volume.EmptyDir.Medium == corev1.StorageMediumMemory {
+				memory = append(memory, volume.Name)
+			}
 		case isInjectedTokenVolume(volume):
 			skipped = append(skipped, volume.Name)
 		default:
@@ -38,14 +45,23 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 		}
 	}
 
+	mounts := map[string]int{}
 	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for _, c := range containers {
 			for _, mount := range c.VolumeMounts {
+				mounts[mount.Name]++
 				if emptyDirs[mount.Name] && (mount.SubPath != "" || mount.SubPathExpr != "") {
 					return nil, fmt.Errorf("container %q mounts a subPath of volume %q, which is not supported on AWS Fargate",
 						c.Name, mount.Name)
 				}
 			}
+		}
+	}
+
+	for _, name := range memory {
+		if mounts[name] > 1 {
+			return nil, fmt.Errorf("volume %q (emptyDir medium Memory) is mounted more than once, which is not supported on AWS "+
+				"Fargate: each ECS tmpfs mount is its container's own, so the mounts would not share it", name)
 		}
 	}
 

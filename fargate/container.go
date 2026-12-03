@@ -165,6 +165,23 @@ func (cntr *container) getStatus(runtimeState types.Container) corev1.ContainerS
 	}
 }
 
+// addTmpfs mounts a memory-backed emptyDir as ECS's tmpfs. Without a sizeLimit it is bounded by the container's memory, as
+// Kubernetes bounds one by the pod's.
+func (cntr *container) addTmpfs(path string, limit *resource.Quantity, readOnly bool) {
+	size := aws.ToInt32(cntr.definition.Memory)
+	if limit != nil && limit.Value() > 0 {
+		size = int32((limit.Value() + MiB - 1) / MiB)
+	}
+	tmpfs := types.Tmpfs{ContainerPath: aws.String(path), Size: size}
+	if readOnly {
+		tmpfs.MountOptions = []string{"ro"}
+	}
+	if cntr.definition.LinuxParameters == nil {
+		cntr.definition.LinuxParameters = &types.LinuxParameters{}
+	}
+	cntr.definition.LinuxParameters.Tmpfs = append(cntr.definition.LinuxParameters.Tmpfs, tmpfs)
+}
+
 // SetResourceRequirements translates Kubernetes container resource requirements to Fargate units.
 func (cntr *container) setResourceRequirements(reqs *corev1.ResourceRequirements) {
 	//

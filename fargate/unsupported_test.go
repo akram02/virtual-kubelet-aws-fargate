@@ -8,6 +8,7 @@ import (
 	"gotest.tools/assert"
 	is "gotest.tools/assert/cmp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // injectedToken is the volume Kubernetes' admission adds to a pod, as it shapes it.
@@ -94,4 +95,63 @@ func TestASubPathIsRefused(t *testing.T) {
 		assert.Assert(t, err != nil)
 		assert.Check(t, is.Contains(err.Error(), `subPath of volume "scratch"`))
 	}
+}
+
+// TestAMemoryEmptyDirIsATmpfsOfItsOneContainer: no task volume; the tmpfs takes the sizeLimit, or else the container's memory.
+func TestAMemoryEmptyDirIsATmpfsOfItsOneContainer(t *testing.T) {
+	limit := resource.MustParse("64Mi")
+	for _, c := range []struct {
+		name  string
+		limit *resource.Quantity
+		size  float64
+		ro    bool
+	}{
+		{"its size limit", &limit, 64, false},
+		{"the container's memory without one", nil, 512, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeaws.Isolate(t)
+			f := fakeaws.NewECS(t)
+			t.Setenv("AWS_ENDPOINT_URL", f.Server.URL)
+			cluster, err := NewCluster(context.Background(), testClusterConfig())
+			assert.NilError(t, err)
+			pod := examplePod()
+			pod.Spec.Volumes = []corev1.Volume{{Name: "ram", VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: c.limit}}}}
+			pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "ram", MountPath: "/ram", ReadOnly: c.ro}}
+
+			_, err = NewPod(context.Background(), cluster, pod)
+
+			assert.NilError(t, err)
+			registered := f.Last("RegisterTaskDefinition").Body
+			assert.Check(t, registered["volumes"] == nil)
+			web := registered["containerDefinitions"].([]interface{})[0].(map[string]interface{})
+			assert.Check(t, web["mountPoints"] == nil)
+			want := map[string]interface{}{"containerPath": "/ram", "size": c.size}
+			if c.ro {
+				want["mountOptions"] = []interface{}{"ro"}
+			}
+			assert.Check(t, is.DeepEqual(web["linuxParameters"], map[string]interface{}{"tmpfs": []interface{}{want}}))
+		})
+	}
+}
+
+// TestAMemoryEmptyDirMountedTwiceOrAnotherMediumIsRefused: two tmpfs mounts would not be one volume, and ECS has no huge pages.
+func TestAMemoryEmptyDirMountedTwiceOrAnotherMediumIsRefused(t *testing.T) {
+	pod := examplePod()
+	pod.Spec.Volumes = []corev1.Volume{{Name: "ram", VolumeSource: corev1.VolumeSource{
+		EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}}}
+	pod.Spec.InitContainers = []corev1.Container{{Name: "fill", Image: "busybox",
+		VolumeMounts: []corev1.VolumeMount{{Name: "ram", MountPath: "/ram"}}}}
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "ram", MountPath: "/ram"}}
+	_, err := CheckPod(pod)
+	assert.Assert(t, err != nil)
+	assert.Check(t, is.Contains(err.Error(), `volume "ram" (emptyDir medium Memory) is mounted more than once`))
+
+	pod = examplePod()
+	pod.Spec.Volumes = []corev1.Volume{{Name: "pages", VolumeSource: corev1.VolumeSource{
+		EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumHugePages}}}}
+	_, err = CheckPod(pod)
+	assert.Assert(t, err != nil)
+	assert.Check(t, is.Contains(err.Error(), `volume "pages" (emptyDir medium HugePages)`))
 }
