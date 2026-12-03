@@ -148,24 +148,33 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 		fgPod.taskRoleArn = val
 	}
 
-	// Register the task definition with Fargate.
-	log.Printf("RegisterTaskDefinition input:%+v", taskDef)
+	// Register the task definition with Fargate. The input and the answer hold the containers' environment, where a Secret's value
+	// arrives as a literal: the family, the containers' names and the answer's ARN are logged, never the documents.
+	log.Printf("RegisterTaskDefinition family:%s containers:%s", aws.ToString(taskDef.Family), containerNames(taskDef.ContainerDefinitions))
 	output, err := client.api.RegisterTaskDefinition(ctx, taskDef)
 	if err != nil {
 		err = fmt.Errorf("failed to register task definition: %v", err)
 		return nil, err
 	}
 
-	log.Printf("RegisterTaskDefinition output:%+v", output)
-
 	// Save the registered task definition ARN.
 	fgPod.taskDefArn = aws.ToString(output.TaskDefinition.TaskDefinitionArn)
+	log.Printf("RegisterTaskDefinition: %s", fgPod.taskDefArn)
 
 	if cluster != nil {
 		cluster.InsertPod(fgPod, tag)
 	}
 
 	return fgPod, nil
+}
+
+// containerNames is the names of the definitions, for a log that must not hold their environment.
+func containerNames(definitions []types.ContainerDefinition) string {
+	names := make([]string, 0, len(definitions))
+	for _, definition := range definitions {
+		names = append(names, aws.ToString(definition.Name))
+	}
+	return strings.Join(names, ",")
 }
 
 // NewPodFromTag creates a new pod identified by a tag.

@@ -109,7 +109,7 @@ func NewFargateProvider(
 
 // CreatePod takes a Kubernetes Pod and deploys it within the Fargate provider.
 func (p *FargateProvider) CreatePod(ctx context.Context, pod *corev1.Pod) error {
-	log.Printf("Received CreatePod request for %+v.\n", pod)
+	log.Printf("Received CreatePod request for %s/%s.\n", pod.Namespace, pod.Name)
 
 	fgPod, err := fargate.NewPod(ctx, p.cluster, pod)
 	if err != nil {
