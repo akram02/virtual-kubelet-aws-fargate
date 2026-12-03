@@ -7,9 +7,18 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+// unsupportedVolumeType names a volume of a kind Fargate cannot hold: every one but emptyDir.
+const unsupportedVolumeType = "volumes not supported: %s is of an unsupported volume Type"
+
 // injectedTokenPrefix is the name Kubernetes' admission gives the ServiceAccount token volume it adds to a pod that does not turn
 // `automountServiceAccountToken` off.
 const injectedTokenPrefix = "kube-api-access-"
+
+// notSupported is how AWS's own Fargate for Kubernetes refuses a pod it cannot run, which stays Pending with the message: EKS's
+// scheduler answers "Pod not supported on Fargate: volumes not supported: <name> is of an unsupported volume Type".
+func notSupported(what string, args ...interface{}) error {
+	return fmt.Errorf("Pod not supported on Fargate: "+what, args...)
+}
 
 // CheckPod says whether the pod can run on Fargate as Kubernetes would run it. The error names the first thing that cannot, so that
 // the pod is refused rather than started without it. skipped names the volumes the pod runs without and its owner should be told of:
@@ -22,7 +31,7 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 	// A sidecar (an init container that keeps running) has no ECS equivalent that Kubernetes' order would survive.
 	for _, c := range pod.Spec.InitContainers {
 		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-			return nil, fmt.Errorf("init container %q is a sidecar (restartPolicy Always), which is not supported on AWS Fargate", c.Name)
+			return nil, notSupported("sidecar init containers not supported: %s", c.Name)
 		}
 	}
 
@@ -31,7 +40,7 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 	for _, volume := range pod.Spec.Volumes {
 		switch {
 		case volume.EmptyDir != nil && volume.EmptyDir.Medium != corev1.StorageMediumDefault && volume.EmptyDir.Medium != corev1.StorageMediumMemory:
-			return nil, fmt.Errorf("volume %q (emptyDir medium %s) is not supported on AWS Fargate", volume.Name, volume.EmptyDir.Medium)
+			return nil, notSupported(unsupportedVolumeType, volume.Name)
 		case volume.EmptyDir != nil:
 			emptyDirs[volume.Name] = true
 			if volume.EmptyDir.Medium == corev1.StorageMediumMemory {
@@ -40,8 +49,7 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 		case isInjectedTokenVolume(volume):
 			skipped = append(skipped, volume.Name)
 		default:
-			return nil, fmt.Errorf("volume %q (%s) is not supported on AWS Fargate: only emptyDir volumes are",
-				volume.Name, volumeKind(volume))
+			return nil, notSupported(unsupportedVolumeType, volume.Name)
 		}
 	}
 
@@ -51,8 +59,7 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 			for _, mount := range c.VolumeMounts {
 				mounts[mount.Name]++
 				if emptyDirs[mount.Name] && (mount.SubPath != "" || mount.SubPathExpr != "") {
-					return nil, fmt.Errorf("container %q mounts a subPath of volume %q, which is not supported on AWS Fargate",
-						c.Name, mount.Name)
+					return nil, notSupported("volumes not supported: %s is mounted with a subPath", mount.Name)
 				}
 			}
 		}
@@ -60,8 +67,8 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 
 	for _, name := range memory {
 		if mounts[name] > 1 {
-			return nil, fmt.Errorf("volume %q (emptyDir medium Memory) is mounted more than once, which is not supported on AWS "+
-				"Fargate: each ECS tmpfs mount is its container's own, so the mounts would not share it", name)
+			// Each ECS tmpfs mount is its container's own, so two mounts would not share the volume.
+			return nil, notSupported("volumes not supported: %s is a memory emptyDir mounted more than once", name)
 		}
 	}
 
@@ -89,24 +96,4 @@ func isInjectedTokenVolume(volume corev1.Volume) bool {
 		}
 	}
 	return true
-}
-
-// volumeKind is the volume's source as a pod's manifest names it.
-func volumeKind(volume corev1.Volume) string {
-	switch {
-	case volume.ConfigMap != nil:
-		return "configMap"
-	case volume.Secret != nil:
-		return "secret"
-	case volume.Projected != nil:
-		return "projected"
-	case volume.DownwardAPI != nil:
-		return "downwardAPI"
-	case volume.PersistentVolumeClaim != nil:
-		return "persistentVolumeClaim"
-	case volume.HostPath != nil:
-		return "hostPath"
-	default:
-		return "this volume type"
-	}
 }

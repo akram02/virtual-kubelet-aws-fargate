@@ -24,7 +24,7 @@ func TestARefusedPodIsAnInvalidInput(t *testing.T) {
 	err := p.CreatePod(context.Background(), pod)
 
 	assert.Assert(t, err != nil)
-	assert.Check(t, is.Contains(err.Error(), `volume "keys" (secret) is not supported`))
+	assert.Check(t, is.Contains(err.Error(), "Pod not supported on Fargate: volumes not supported: keys is of an unsupported volume Type"))
 	assert.Check(t, is.Len(events.Events, 0))
 }
 

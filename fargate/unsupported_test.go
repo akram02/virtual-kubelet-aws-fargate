@@ -30,31 +30,30 @@ func TestAVolumeFargateCannotHoldIsRefusedByName(t *testing.T) {
 	declaredToken := injectedToken()
 	declaredToken.Name = "my-token"
 
-	for _, c := range []struct {
-		volume corev1.Volume
-		kind   string
-	}{
-		{corev1.Volume{Name: "settings", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{}}}, "configMap"},
-		{corev1.Volume{Name: "keys", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{}}}, "secret"},
-		{corev1.Volume{Name: "labels", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{}}}, "downwardAPI"},
-		{corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{}}}, "persistentVolumeClaim"},
-		{corev1.Volume{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc"}}}, "hostPath"},
-		{declaredToken, "projected"},
-		{secretProjection, "projected"},
+	for kind, volume := range map[string]corev1.Volume{
+		"configMap":                 {Name: "settings", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{}}},
+		"secret":                    {Name: "keys", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{}}},
+		"downwardAPI":               {Name: "labels", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{}}},
+		"persistentVolumeClaim":     {Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{}}},
+		"hostPath":                  {Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc"}}},
+		"a declared token":          declaredToken,
+		"a secret beside the token": secretProjection,
 	} {
-		t.Run(c.volume.Name+"/"+c.kind, func(t *testing.T) {
+		volume := volume
+		t.Run(kind, func(t *testing.T) {
 			fakeaws.Isolate(t)
 			f := fakeaws.NewECS(t)
 			t.Setenv("AWS_ENDPOINT_URL", f.Server.URL)
 			cluster, err := NewCluster(context.Background(), testClusterConfig())
 			assert.NilError(t, err)
 			pod := examplePod()
-			pod.Spec.Volumes = []corev1.Volume{c.volume}
+			pod.Spec.Volumes = []corev1.Volume{volume}
 
 			_, err = NewPod(context.Background(), cluster, pod)
 
 			assert.Assert(t, err != nil, "the pod was accepted")
-			assert.Check(t, is.Contains(err.Error(), `volume "`+c.volume.Name+`" (`+c.kind+`)`))
+			assert.Check(t, is.Equal(err.Error(),
+				"Pod not supported on Fargate: volumes not supported: "+volume.Name+" is of an unsupported volume Type"))
 			assert.Check(t, is.Equal(f.Count("RegisterTaskDefinition"), 0))
 		})
 	}
@@ -93,7 +92,7 @@ func TestASubPathIsRefused(t *testing.T) {
 		pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{mount}
 		_, err := CheckPod(pod)
 		assert.Assert(t, err != nil)
-		assert.Check(t, is.Contains(err.Error(), `subPath of volume "scratch"`))
+		assert.Check(t, is.Equal(err.Error(), "Pod not supported on Fargate: volumes not supported: scratch is mounted with a subPath"))
 	}
 }
 
@@ -146,12 +145,12 @@ func TestAMemoryEmptyDirMountedTwiceOrAnotherMediumIsRefused(t *testing.T) {
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "ram", MountPath: "/ram"}}
 	_, err := CheckPod(pod)
 	assert.Assert(t, err != nil)
-	assert.Check(t, is.Contains(err.Error(), `volume "ram" (emptyDir medium Memory) is mounted more than once`))
+	assert.Check(t, is.Contains(err.Error(), "volumes not supported: ram is a memory emptyDir mounted more than once"))
 
 	pod = examplePod()
 	pod.Spec.Volumes = []corev1.Volume{{Name: "pages", VolumeSource: corev1.VolumeSource{
 		EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumHugePages}}}}
 	_, err = CheckPod(pod)
 	assert.Assert(t, err != nil)
-	assert.Check(t, is.Contains(err.Error(), `volume "pages" (emptyDir medium HugePages)`))
+	assert.Check(t, is.Contains(err.Error(), "volumes not supported: pages is of an unsupported volume Type"))
 }

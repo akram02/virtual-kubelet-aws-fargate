@@ -74,7 +74,7 @@ func TestASidecarInitContainerIsRefused(t *testing.T) {
 	pod.Spec.InitContainers[1].RestartPolicy = &always
 	_, err := CheckPod(pod)
 	assert.Assert(t, err != nil)
-	assert.Check(t, is.Contains(err.Error(), `init container "migrate" is a sidecar`))
+	assert.Check(t, is.Contains(err.Error(), "Pod not supported on Fargate: sidecar init containers not supported: migrate"))
 }
 
 func running(name string) types.Container {
