@@ -59,8 +59,10 @@ type Pod struct {
 	// The QoS class the API server gave the pod when it was made (`status.qosClass`), which a current API server does not
 	// let a status update change; empty for a pod this provider found again from its task, whose class the provider reads
 	// from Kubernetes (provider.go GetPodStatus).
-	qosClass corev1.PodQOSClass
-	containers      map[string]*container
+	qosClass   corev1.PodQOSClass
+	containers map[string]*container
+	// The init containers' names in the order they run.
+	initContainers []string
 }
 
 // NewPod creates a new Kubernetes pod on Fargate.
@@ -100,10 +102,9 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 		}
 	}
 
-	// For each container in the pod...
-	for _, containerSpec := range pod.Spec.Containers {
-		// Create a container definition.
-		cntr, err := newContainer(&containerSpec)
+	// definitionOf is a container of the pod as ECS takes it, with its mounts and its logs.
+	definitionOf := func(containerSpec *corev1.Container) (*container, error) {
+		cntr, err := newContainer(containerSpec)
 		if err != nil {
 			return nil, err
 		}
@@ -121,6 +122,52 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 		if cluster.cloudWatchLogGroupName != "" {
 			cntr.configureLogs(cluster.region, cluster.cloudWatchLogGroupName, tag)
 		}
+		return cntr, nil
+	}
+	// after makes a definition wait until the named container has exited 0.
+	after := func(cntr *container, name string) {
+		if name != "" {
+			cntr.definition.DependsOn = []types.ContainerDependency{
+				{ContainerName: aws.String(name), Condition: types.ContainerConditionSuccess}}
+		}
+	}
+
+	// Init containers run one at a time, each after the one before has exited 0, and every app container after the last of
+	// them: ECS's container dependencies, where a container others wait on for SUCCESS cannot be essential.
+	//
+	// Kubernetes' pod request is the larger of any one init container's and the sum of the app containers'. ECS adds up the
+	// CPU and the memory reservations containers declare, so an init container declares its hard memory limit alone.
+	var initCPU, initMemory int64
+	var previous string
+	for i := range pod.Spec.InitContainers {
+		containerSpec := &pod.Spec.InitContainers[i]
+		cntr, err := definitionOf(containerSpec)
+		if err != nil {
+			return nil, err
+		}
+		cntr.init = true
+		cntr.definition.Essential = aws.Bool(false)
+		after(cntr, previous)
+		previous = containerSpec.Name
+
+		initCPU = max(initCPU, int64(cntr.definition.Cpu))
+		initMemory = max(initMemory, int64(aws.ToInt32(cntr.definition.Memory)))
+		cntr.definition.Cpu = 0
+		cntr.definition.MemoryReservation = nil
+
+		fgPod.containers[containerSpec.Name] = cntr
+		fgPod.initContainers = append(fgPod.initContainers, containerSpec.Name)
+		taskDef.ContainerDefinitions = append(taskDef.ContainerDefinitions, cntr.definition)
+	}
+
+	// For each container in the pod...
+	for i := range pod.Spec.Containers {
+		containerSpec := &pod.Spec.Containers[i]
+		cntr, err := definitionOf(containerSpec)
+		if err != nil {
+			return nil, err
+		}
+		after(cntr, previous)
 
 		// Add the container's resource requirements to its pod's total resource requirements.
 		fgPod.taskCPU += int64(cntr.definition.Cpu)
@@ -132,6 +179,8 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 		// Insert container definition to the task definition.
 		taskDef.ContainerDefinitions = append(taskDef.ContainerDefinitions, cntr.definition)
 	}
+	fgPod.taskCPU = max(fgPod.taskCPU, initCPU)
+	fgPod.taskMemory = max(fgPod.taskMemory, initMemory)
 
 	// Set task resource limits.
 	err := fgPod.mapTaskSize()
@@ -393,6 +442,7 @@ func (pod *Pod) describe(ctx context.Context) (*types.Task, error) {
 // GetSpec returns the specification of a Kubernetes pod on Fargate.
 func (pod *Pod) getSpec(task *types.Task) (*corev1.Pod, error) {
 	containers := make([]corev1.Container, 0, len(task.Containers))
+	inits := map[string]corev1.Container{}
 
 	for _, c := range task.Containers {
 		cntrDef := pod.containers[aws.ToString(c.Name)].definition
@@ -435,7 +485,18 @@ func (pod *Pod) getSpec(task *types.Task) (*corev1.Pod, error) {
 			})
 		}
 
+		if pod.containers[cntr.Name].init {
+			inits[cntr.Name] = cntr
+			continue
+		}
 		containers = append(containers, cntr)
+	}
+
+	var initContainers []corev1.Container
+	for _, name := range pod.initContainers {
+		if cntr, ok := inits[name]; ok {
+			initContainers = append(initContainers, cntr)
+		}
 	}
 
 	annotations := make(map[string]string)
@@ -456,9 +517,10 @@ func (pod *Pod) getSpec(task *types.Task) (*corev1.Pod, error) {
 			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
-			NodeName:   pod.cluster.nodeName,
-			Volumes:    []corev1.Volume{},
-			Containers: containers,
+			NodeName:       pod.cluster.nodeName,
+			Volumes:        []corev1.Volume{},
+			InitContainers: initContainers,
+			Containers:     containers,
 		},
 		Status: pod.getStatus(task),
 	}
@@ -495,6 +557,11 @@ func (pod *Pod) getStatus(task *types.Task) corev1.PodStatus {
 		phase = stoppedPhase(task)
 	}
 
+	initStatuses, initialized := pod.initStatus(task)
+	if !initialized && pod.taskStatus != taskStatusStopped && phase != corev1.PodUnknown {
+		phase = corev1.PodPending
+	}
+
 	// Set pod conditions based on task's last known status.
 	isScheduled := corev1.ConditionFalse
 	isInitialized := corev1.ConditionFalse
@@ -513,6 +580,11 @@ func (pod *Pod) getStatus(task *types.Task) corev1.PodStatus {
 		isScheduled = corev1.ConditionTrue
 		isInitialized = corev1.ConditionTrue
 		isReady = corev1.ConditionTrue
+	}
+
+	if !initialized {
+		isInitialized = corev1.ConditionFalse
+		isReady = corev1.ConditionFalse
 	}
 
 	conditions := []corev1.PodCondition{
@@ -551,7 +623,15 @@ func (pod *Pod) getStatus(task *types.Task) corev1.PodStatus {
 	// Get statuses from all containers in this pod.
 	containerStatuses := make([]corev1.ContainerStatus, 0, len(task.Containers))
 	for _, cntr := range task.Containers {
-		containerStatuses = append(containerStatuses, pod.containers[aws.ToString(cntr.Name)].getStatus(cntr))
+		held := pod.containers[aws.ToString(cntr.Name)]
+		if held.init {
+			continue
+		}
+		status := held.getStatus(cntr)
+		if !initialized {
+			status = waitingForInit(status)
+		}
+		containerStatuses = append(containerStatuses, status)
 	}
 
 	// Build the pod status structure to be reported.
@@ -563,10 +643,44 @@ func (pod *Pod) getStatus(task *types.Task) corev1.PodStatus {
 		HostIP:                privateIPv4Address,
 		PodIP:                 privateIPv4Address,
 		StartTime:             &startTime,
-		InitContainerStatuses: nil,
+		InitContainerStatuses: initStatuses,
 		ContainerStatuses:     containerStatuses,
 		QOSClass:              pod.qosClass,
 	}
 
 	return status
+}
+
+// waitingForInit is a container's status while an init container before it has not exited 0: it has not started, whatever
+// ECS says of it once the task stops.
+func waitingForInit(status corev1.ContainerStatus) corev1.ContainerStatus {
+	status.Ready = false
+	status.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}
+	return status
+}
+
+// initStatus is the init containers' statuses in the order they run, and whether each has exited 0.
+func (pod *Pod) initStatus(task *types.Task) ([]corev1.ContainerStatus, bool) {
+	held := map[string]types.Container{}
+	for _, cntr := range task.Containers {
+		held[aws.ToString(cntr.Name)] = cntr
+	}
+	var statuses []corev1.ContainerStatus
+	initialized := true
+	for _, name := range pod.initContainers {
+		runtime, ok := held[name]
+		if !ok {
+			runtime = types.Container{Name: aws.String(name), LastStatus: aws.String(containerStatusPending)}
+		}
+		status := pod.containers[name].getStatus(runtime)
+		succeeded := aws.ToString(runtime.LastStatus) == containerStatusStopped && runtime.ExitCode != nil && *runtime.ExitCode == 0
+		status.Ready = succeeded
+		// After one that has not exited 0, the rest have not started.
+		if !initialized {
+			status = waitingForInit(status)
+		}
+		initialized = initialized && succeeded
+		statuses = append(statuses, status)
+	}
+	return statuses, initialized
 }

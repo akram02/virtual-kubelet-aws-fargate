@@ -31,6 +31,8 @@ const (
 
 // Container is the representation of a Kubernetes container in Fargate.
 type container struct {
+	// init says the pod's container is an init container: non-essential in ECS, and waited on by what runs after it.
+	init       bool
 	definition types.ContainerDefinition
 	startTime  time.Time
 	finishTime time.Time
@@ -75,6 +77,8 @@ func newContainerFromDefinition(def types.ContainerDefinition, startTime *time.T
 	var cntr container
 
 	cntr.definition = def
+	// The provider registers only init containers as non-essential.
+	cntr.init = def.Essential != nil && !*def.Essential
 
 	if startTime != nil {
 		cntr.startTime = *startTime

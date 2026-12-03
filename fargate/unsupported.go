@@ -18,6 +18,13 @@ const injectedTokenPrefix = "kube-api-access-"
 // ECS has one volume a pod's containers can share without storage of the customer's own: a bind volume, which an emptyDir is. It has
 // no ConfigMap or Secret volume; its `secrets` give environment variables from Secrets Manager or Parameter Store, not files.
 func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
+	// A sidecar (an init container that keeps running) has no ECS equivalent that Kubernetes' order would survive.
+	for _, c := range pod.Spec.InitContainers {
+		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			return nil, fmt.Errorf("init container %q is a sidecar (restartPolicy Always), which is not supported on AWS Fargate", c.Name)
+		}
+	}
+
 	emptyDirs := map[string]bool{}
 	for _, volume := range pod.Spec.Volumes {
 		switch {

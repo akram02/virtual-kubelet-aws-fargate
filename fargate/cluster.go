@@ -240,6 +240,10 @@ func (c *Cluster) loadPodState(ctx context.Context) error {
 			pod.taskCPU += int64(cntr.definition.Cpu)
 			pod.taskMemory += int64(aws.ToInt32(cntr.definition.Memory))
 			pod.containers[aws.ToString(cntrDef.Name)] = cntr
+			if cntr.init {
+				// The definition lists them first, in the order they run.
+				pod.initContainers = append(pod.initContainers, aws.ToString(cntrDef.Name))
+			}
 
 			log.Printf("Found pod %s/%s on cluster %s.", pod.namespace, pod.name, c.name)
 		}

@@ -32,4 +32,3 @@ func TestAnEmptyDirIsABindVolume(t *testing.T) {
 	assert.Check(t, is.DeepEqual(web["mountPoints"], []interface{}{
 		map[string]interface{}{"sourceVolume": "scratch", "containerPath": "/ed", "readOnly": false}}))
 }
-
