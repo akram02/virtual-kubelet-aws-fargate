@@ -42,6 +42,9 @@ import (
 	"k8s.io/apiserver/pkg/server/dynamiccertificates"
 	"k8s.io/apiserver/pkg/server/options"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 )
 
@@ -347,6 +350,11 @@ func newNode(ctx context.Context, o *opts, client kubernetes.Interface) (*nodeut
 		)
 	}
 
+	// Warnings the provider records on a pod it runs without part of.
+	events := record.NewBroadcaster()
+	events.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: client.CoreV1().Events("")})
+	recorder := events.NewRecorder(scheme.Scheme, corev1.EventSource{Component: o.nodeName + "/fargate-provider"})
+
 	return nodeutil.NewNode(o.nodeName,
 		func(pc nodeutil.ProviderConfig) (nodeutil.Provider, node.NodeProvider, error) {
 			p, err := vkaws.NewFargateProvider(ctx, o.providerConfig, o.nodeName, o.operatingSystem, o.internalIP, port)
@@ -355,6 +363,7 @@ func newNode(ctx context.Context, o *opts, client kubernetes.Interface) (*nodeut
 			}
 			p.ConfigureNode(ctx, pc.Node)
 			p.UsePodLister(pc.Pods)
+			p.UseEventRecorder(recorder)
 			return p, nil, nil
 		},
 		nodeOpts...,

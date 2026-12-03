@@ -77,6 +77,11 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 
 	tag := fgPod.buildTaskDefinitionTag()
 
+	// Refused before anything is registered: what Fargate cannot hold is never silently left out.
+	if _, err := CheckPod(pod); err != nil {
+		return nil, err
+	}
+
 	// Create a task definition matching the pod spec.
 	taskDef := &ecs.RegisterTaskDefinitionInput{
 		Family:                  aws.String(tag),
@@ -86,7 +91,7 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 	}
 
 	// Each emptyDir volume is a Fargate bind volume (a volume with a name and no host path), which the task's containers
-	// share. ConfigMap, Secret and other volumes stay unmapped.
+	// share. CheckPod has refused every other kind but the ServiceAccount token admission adds, whose mounts are left out.
 	emptyDirs := map[string]bool{}
 	for _, volume := range pod.Spec.Volumes {
 		if volume.EmptyDir != nil {

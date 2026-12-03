@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	corev1listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/record"
 	statsv1alpha1 "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 )
 
@@ -39,12 +40,30 @@ type FargateProvider struct {
 
 	// The pods as Kubernetes holds them (Virtual Kubelet's lister), from which a pod's status takes its QoS class.
 	pods corev1listers.PodLister
+
+	// Where warnings about a pod are recorded.
+	events record.EventRecorder
 }
 
 // UsePodLister gives the provider Kubernetes' view of its pods, which Virtual Kubelet hands every provider
 // (nodeutil.ProviderConfig.Pods).
 func (p *FargateProvider) UsePodLister(pods corev1listers.PodLister) {
 	p.pods = pods
+}
+
+// reasonTokenNotMounted is the reason of the event on a pod that runs without its ServiceAccount token.
+const reasonTokenNotMounted = "ServiceAccountTokenNotMounted"
+
+// UseEventRecorder gives the provider somewhere to record a warning about a pod it runs without part of.
+func (p *FargateProvider) UseEventRecorder(recorder record.EventRecorder) {
+	p.events = recorder
+}
+
+func (p *FargateProvider) warn(pod *corev1.Pod, reason, message string) {
+	log.Printf("Pod %s/%s: %s.\n", pod.Namespace, pod.Name, message)
+	if p.events != nil {
+		p.events.Event(pod, corev1.EventTypeWarning, reason, message)
+	}
 }
 
 // Capacity represents the provisioned capacity on a Fargate cluster.
@@ -110,6 +129,16 @@ func NewFargateProvider(
 // CreatePod takes a Kubernetes Pod and deploys it within the Fargate provider.
 func (p *FargateProvider) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	log.Printf("Received CreatePod request for %s/%s.\n", pod.Namespace, pod.Name)
+
+	skipped, err := fargate.CheckPod(pod)
+	if err != nil {
+		log.Printf("Refused pod %s/%s: %v.\n", pod.Namespace, pod.Name, err)
+		return errdefs.InvalidInput(err.Error())
+	}
+	for _, volume := range skipped {
+		p.warn(pod, reasonTokenNotMounted, fmt.Sprintf("volume %q, the ServiceAccount token, is not mounted: AWS Fargate "+
+			"cannot hold it. A task gets AWS credentials from its task role (the %q annotation).", volume, "iam.amazonaws.com/role"))
+	}
 
 	fgPod, err := fargate.NewPod(ctx, p.cluster, pod)
 	if err != nil {
