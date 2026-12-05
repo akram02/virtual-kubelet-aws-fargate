@@ -272,3 +272,65 @@ func TestKubeletPortSetsTheListenAddress(t *testing.T) {
 	t.Setenv("KUBELET_PORT", "10260")
 	assert.Check(t, is.Equal(defaultOpts().listenAddress, ":10260"))
 }
+
+// TestAPodsEFSClaimIsMountedThroughTheCommand: the command gives the provider its cluster client, so that a pod's claim on an
+// EFS PersistentVolume is read and mounted.
+func TestAPodsEFSClaimIsMountedThroughTheCommand(t *testing.T) {
+	client := startAPIServer(t)
+	fakeaws.Isolate(t)
+	ecs := fakeaws.NewECS(t)
+	t.Setenv("AWS_ENDPOINT_URL", ecs.Server.URL)
+
+	providerConfig := filepath.Join(t.TempDir(), "fargate.toml")
+	assert.NilError(t, os.WriteFile(providerConfig, []byte(fmt.Sprintf(`
+Region = "%s"
+ClusterName = "test"
+Subnets = ["%s"]
+SecurityGroups = ["%s"]
+`, fakeaws.Region, fakeaws.Subnet, fakeaws.SecurityGroup)), 0o600))
+	o := defaultOpts()
+	o.nodeName = "vk-test"
+	o.providerConfig = providerConfig
+	o.internalIP = "10.0.0.1"
+	o.certPath, o.keyPath = "", ""
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	size := corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+	access := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+	class := ""
+	_, err := client.CoreV1().PersistentVolumes().Create(ctx, &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "efs-pv"},
+		Spec: corev1.PersistentVolumeSpec{Capacity: size, AccessModes: access, StorageClassName: class,
+			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+				Driver: "efs.csi.aws.com", VolumeHandle: "fs-12345678:/app"}}}}, metav1.CreateOptions{})
+	assert.NilError(t, err)
+	claim, err := client.CoreV1().PersistentVolumeClaims("default").Create(ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "files", Namespace: "default"},
+		Spec: corev1.PersistentVolumeClaimSpec{AccessModes: access, StorageClassName: &class, VolumeName: "efs-pv",
+			Resources: corev1.VolumeResourceRequirements{Requests: size}}}, metav1.CreateOptions{})
+	assert.NilError(t, err)
+	claim.Status.Phase = corev1.ClaimBound // no controller runs here to bind it
+	_, err = client.CoreV1().PersistentVolumeClaims("default").UpdateStatus(ctx, claim, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+
+	vk, err := newNode(ctx, o, client)
+	assert.NilError(t, err)
+	go func() { _ = vk.Run(ctx) }()
+	assert.NilError(t, vk.WaitReady(ctx, time.Minute))
+
+	automount := false
+	_, err = client.CoreV1().Pods("default").Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "claiming", Namespace: "default"},
+		Spec: corev1.PodSpec{NodeName: "vk-test", AutomountServiceAccountToken: &automount,
+			Tolerations: []corev1.Toleration{{Key: "virtual-kubelet.io/provider", Operator: corev1.TolerationOpExists}},
+			Containers: []corev1.Container{{Name: "web", Image: "public.ecr.aws/docker/library/busybox:latest",
+				VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}}},
+			Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "files"}}}}}}, metav1.CreateOptions{})
+	assert.NilError(t, err)
+
+	eventually(t, "RunTask", 30*time.Second, func() bool { return ecs.Count("RunTask") >= 1 })
+	assert.Check(t, is.DeepEqual(ecs.Last("RegisterTaskDefinition").Body["volumes"], []interface{}{map[string]interface{}{
+		"name": "data", "efsVolumeConfiguration": map[string]interface{}{
+			"fileSystemId": "fs-12345678", "rootDirectory": "/app", "transitEncryption": "ENABLED"}}}))
+}

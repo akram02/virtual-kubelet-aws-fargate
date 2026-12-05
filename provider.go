@@ -12,6 +12,8 @@ import (
 	"github.com/virtual-kubelet/virtual-kubelet/node/api"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/record"
 	statsv1alpha1 "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
@@ -43,6 +45,9 @@ type FargateProvider struct {
 
 	// Where warnings about a pod are recorded.
 	events record.EventRecorder
+
+	// The cluster's API, for the claims and volumes a pod names.
+	kube kubernetes.Interface
 }
 
 // UsePodLister gives the provider Kubernetes' view of its pods, which Virtual Kubelet hands every provider
@@ -60,6 +65,44 @@ const reasonProbeNotRun = "ProbeNotRun"
 // UseEventRecorder gives the provider somewhere to record a warning about a pod it runs without part of.
 func (p *FargateProvider) UseEventRecorder(recorder record.EventRecorder) {
 	p.events = recorder
+}
+
+// UseKubeClient gives the provider the client it reads a pod's PersistentVolumeClaims and PersistentVolumes with.
+func (p *FargateProvider) UseKubeClient(client kubernetes.Interface) {
+	p.kube = client
+}
+
+// efsVolumes reads, for each of the pod's claim volumes, the claim and the PersistentVolume bound to it, as the EFS driver reads
+// them. A claim not bound yet, or not read, is an error the pod is retried after; a volume that is not an EFS one a Fargate task
+// can be given refuses the pod.
+func (p *FargateProvider) efsVolumes(ctx context.Context, pod *corev1.Pod) (map[string]fargate.EFSVolume, error) {
+	volumes := map[string]fargate.EFSVolume{}
+	for _, volume := range pod.Spec.Volumes {
+		claim := volume.PersistentVolumeClaim
+		if claim == nil {
+			continue
+		}
+		if p.kube == nil {
+			return nil, fmt.Errorf("volume %s: no cluster client to read claim %s with", volume.Name, claim.ClaimName)
+		}
+		bound, err := p.kube.CoreV1().PersistentVolumeClaims(pod.Namespace).Get(ctx, claim.ClaimName, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("volume %s: claim %s: %w", volume.Name, claim.ClaimName, err)
+		}
+		if bound.Status.Phase != corev1.ClaimBound || bound.Spec.VolumeName == "" {
+			return nil, fmt.Errorf("volume %s: claim %s is not bound yet", volume.Name, claim.ClaimName)
+		}
+		persistent, err := p.kube.CoreV1().PersistentVolumes().Get(ctx, bound.Spec.VolumeName, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("volume %s: PersistentVolume %s: %w", volume.Name, bound.Spec.VolumeName, err)
+		}
+		efs, err := fargate.EFSVolumeOf(volume.Name, persistent)
+		if err != nil {
+			return nil, errdefs.InvalidInput(err.Error())
+		}
+		volumes[volume.Name] = efs
+	}
+	return volumes, nil
 }
 
 func (p *FargateProvider) warn(pod *corev1.Pod, reason, message string) {
@@ -168,7 +211,13 @@ func (p *FargateProvider) CreatePod(ctx context.Context, pod *corev1.Pod) error 
 		p.warn(pod, reasonProbeNotRun, message)
 	}
 
-	fgPod, err := fargate.NewPod(ctx, p.cluster, pod)
+	volumes, err := p.efsVolumes(ctx, pod)
+	if err != nil {
+		log.Printf("Failed to read the volumes of pod %s/%s: %v.\n", pod.Namespace, pod.Name, err)
+		return err
+	}
+
+	fgPod, err := fargate.NewPod(ctx, p.cluster, pod, fargate.WithEFSVolumes(volumes))
 	if err != nil {
 		log.Printf("Failed to create pod: %v.\n", err)
 		return err

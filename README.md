@@ -84,6 +84,16 @@ virtual-kubelet                 Ready     agent     5s        v1.8.3
 
 To disconnect, stop the virtual-kubelet process.
 
+## Storage that outlives a pod: Amazon EFS
+
+A pod may mount a PersistentVolumeClaim bound to a PersistentVolume of the Amazon EFS CSI driver (`efs.csi.aws.com`), as on Amazon
+EKS with Fargate: made beforehand (static provisioning), with the driver's `volumeHandle`
+(`<file system>[:<path>[:<access point>]]`) and encryption in transit unless `volumeAttributes.encryptInTransit` is `"false"`. No driver
+needs to be installed. The file system's mount target must be reachable from the pod's subnet and security group (NFS, port 2049).
+Other volume types, `subPath` mounts of a claim, mount options other than `tls` and other volume attributes refuse the pod.
+
+The identity virtual-kubelet uses in the cluster needs `get` on `persistentvolumeclaims` and `persistentvolumes`.
+
 ## Deploying Kubernetes pods in AWS Fargate
 
 Virtual-kubelet currently supports only a subset of regular kubelet functionality. In order to not

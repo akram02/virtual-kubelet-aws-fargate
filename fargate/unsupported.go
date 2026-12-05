@@ -7,7 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// unsupportedVolumeType names a volume of a kind Fargate cannot hold: every one but emptyDir.
+// unsupportedVolumeType names a volume of a kind Fargate cannot hold: every one but emptyDir and a claim on Amazon EFS.
 const unsupportedVolumeType = "volumes not supported: %s is of an unsupported volume Type"
 
 // injectedTokenPrefix is the name Kubernetes' admission gives the ServiceAccount token volume it adds to a pod that does not turn
@@ -25,8 +25,9 @@ func notSupported(what string, args ...interface{}) error {
 // only the ServiceAccount token volume admission added, which every pod carries and ECS has no way to hold.
 //
 // ECS has one volume a pod's containers can share without storage of the customer's own: a bind volume, which an emptyDir is. A
-// memory-backed emptyDir is ECS's tmpfs mount, which is one container's own, so it can be mounted once. ECS has no ConfigMap or
-// Secret volume; its `secrets` give environment variables from Secrets Manager or Parameter Store, not files.
+// memory-backed emptyDir is ECS's tmpfs mount, which is one container's own, so it can be mounted once. A PersistentVolumeClaim is
+// taken here and held to Amazon EFS once its PersistentVolume is read (`EFSVolumeOf`). ECS has no ConfigMap or Secret volume; its
+// `secrets` give environment variables from Secrets Manager or Parameter Store, not files.
 func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 	// A sidecar (an init container that keeps running) has no ECS equivalent that Kubernetes' order would survive.
 	for _, c := range pod.Spec.InitContainers {
@@ -36,6 +37,7 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 	}
 
 	emptyDirs := map[string]bool{}
+	claims := map[string]bool{}
 	var memory []string
 	for _, volume := range pod.Spec.Volumes {
 		switch {
@@ -46,6 +48,8 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 			if volume.EmptyDir.Medium == corev1.StorageMediumMemory {
 				memory = append(memory, volume.Name)
 			}
+		case volume.PersistentVolumeClaim != nil:
+			claims[volume.Name] = true
 		case isInjectedTokenVolume(volume):
 			skipped = append(skipped, volume.Name)
 		default:
@@ -58,7 +62,7 @@ func CheckPod(pod *corev1.Pod) (skipped []string, err error) {
 		for _, c := range containers {
 			for _, mount := range c.VolumeMounts {
 				mounts[mount.Name]++
-				if emptyDirs[mount.Name] && (mount.SubPath != "" || mount.SubPathExpr != "") {
+				if (emptyDirs[mount.Name] || claims[mount.Name]) && (mount.SubPath != "" || mount.SubPathExpr != "") {
 					return nil, notSupported("volumes not supported: %s is mounted with a subPath", mount.Name)
 				}
 			}

@@ -364,6 +364,7 @@ func newNode(ctx context.Context, o *opts, client kubernetes.Interface) (*nodeut
 			p.ConfigureNode(ctx, pc.Node)
 			p.UsePodLister(pc.Pods)
 			p.UseEventRecorder(recorder)
+			p.UseKubeClient(client)
 			return p, nil, nil
 		},
 		nodeOpts...,

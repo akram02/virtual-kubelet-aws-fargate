@@ -66,7 +66,7 @@ type Pod struct {
 }
 
 // NewPod creates a new Kubernetes pod on Fargate.
-func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error) {
+func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod, options ...PodOption) (*Pod, error) {
 	// Initialize the pod.
 	fgPod := &Pod{
 		namespace:  pod.Namespace,
@@ -79,8 +79,16 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 
 	tag := fgPod.buildTaskDefinitionTag()
 
+	var given podOptions
+	for _, option := range options {
+		option(&given)
+	}
+
 	// Refused before anything is registered: what Fargate cannot hold is never silently left out.
 	if _, err := CheckPod(pod); err != nil {
+		return nil, err
+	}
+	if err := claimsWithoutVolume(pod, given.efs); err != nil {
 		return nil, err
 	}
 
@@ -97,8 +105,13 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 	// A memory-backed emptyDir is a tmpfs mount of the one container that mounts it, and no volume of the task.
 	emptyDirs := map[string]bool{}
 	memoryDirs := map[string]*resource.Quantity{} // each with its sizeLimit, if it has one
+	efsDirs := map[string]bool{}                  // each with whether it is read-only whatever its mounts say
 	for _, volume := range pod.Spec.Volumes {
 		switch {
+		case volume.PersistentVolumeClaim != nil:
+			efs := given.efs[volume.Name]
+			efsDirs[volume.Name] = efs.ReadOnly || volume.PersistentVolumeClaim.ReadOnly
+			taskDef.Volumes = append(taskDef.Volumes, types.Volume{Name: aws.String(volume.Name), EfsVolumeConfiguration: efs.configuration()})
 		case volume.EmptyDir == nil:
 		case volume.EmptyDir.Medium == corev1.StorageMediumMemory:
 			memoryDirs[volume.Name] = volume.EmptyDir.SizeLimit
@@ -118,11 +131,11 @@ func NewPod(ctx context.Context, cluster *Cluster, pod *corev1.Pod) (*Pod, error
 			if limit, ok := memoryDirs[mount.Name]; ok {
 				cntr.addTmpfs(mount.MountPath, limit, mount.ReadOnly)
 			}
-			if emptyDirs[mount.Name] {
+			if readOnly, claimed := efsDirs[mount.Name]; claimed || emptyDirs[mount.Name] {
 				cntr.definition.MountPoints = append(cntr.definition.MountPoints, types.MountPoint{
 					SourceVolume:  aws.String(mount.Name),
 					ContainerPath: aws.String(mount.MountPath),
-					ReadOnly:      aws.Bool(mount.ReadOnly),
+					ReadOnly:      aws.Bool(mount.ReadOnly || readOnly),
 				})
 			}
 		}
