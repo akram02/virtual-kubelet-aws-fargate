@@ -54,6 +54,9 @@ func (p *FargateProvider) UsePodLister(pods corev1listers.PodLister) {
 // reasonTokenNotMounted is the reason of the event on a pod that runs without its ServiceAccount token.
 const reasonTokenNotMounted = "ServiceAccountTokenNotMounted"
 
+// reasonProbeNotRun is the reason of the event on a pod one of whose containers declares a probe, which this provider does not run.
+const reasonProbeNotRun = "ProbeNotRun"
+
 // UseEventRecorder gives the provider somewhere to record a warning about a pod it runs without part of.
 func (p *FargateProvider) UseEventRecorder(recorder record.EventRecorder) {
 	p.events = recorder
@@ -64,6 +67,28 @@ func (p *FargateProvider) warn(pod *corev1.Pod, reason, message string) {
 	if p.events != nil {
 		p.events.Event(pod, corev1.EventTypeWarning, reason, message)
 	}
+}
+
+// unrunProbes says of each probe the pod's containers declare that it is not run, and what follows. Without it a pod reads Ready,
+// and a container that would fail its probe is left running, with nothing said.
+func unrunProbes(pod *corev1.Pod) (messages []string) {
+	for _, c := range pod.Spec.Containers {
+		for _, probe := range []struct {
+			name     string
+			declared *corev1.Probe
+			follows  string
+		}{
+			{"livenessProbe", c.LivenessProbe, "the container is not restarted when it would fail it"},
+			{"readinessProbe", c.ReadinessProbe, "the pod reads Ready as soon as its task runs"},
+			{"startupProbe", c.StartupProbe, "the container counts as started as soon as it runs"},
+		} {
+			if probe.declared != nil {
+				messages = append(messages, fmt.Sprintf("container %q: %s is not run: the AWS Fargate provider runs no probes, so %s.",
+					c.Name, probe.name, probe.follows))
+			}
+		}
+	}
+	return messages
 }
 
 // Capacity represents the provisioned capacity on a Fargate cluster.
@@ -138,6 +163,9 @@ func (p *FargateProvider) CreatePod(ctx context.Context, pod *corev1.Pod) error 
 	for _, volume := range skipped {
 		p.warn(pod, reasonTokenNotMounted, fmt.Sprintf("volume %q, the ServiceAccount token, is not mounted: AWS Fargate "+
 			"cannot hold it. A task gets AWS credentials from its task role (the %q annotation).", volume, "iam.amazonaws.com/role"))
+	}
+	for _, message := range unrunProbes(pod) {
+		p.warn(pod, reasonProbeNotRun, message)
 	}
 
 	fgPod, err := fargate.NewPod(ctx, p.cluster, pod)

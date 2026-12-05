@@ -66,3 +66,38 @@ func TestCreatePodLogsNoEnvironmentValue(t *testing.T) {
 	assert.Check(t, is.Contains(logged.String(), "Received CreatePod request for default/p"), "the request is still logged")
 	assert.Check(t, !bytes.Contains(logged.Bytes(), []byte("s3cret-value-9f8e7d")), "an environment value reached the log")
 }
+
+// TestEveryDeclaredProbeIsSaidNotToRun: the provider runs no probes. A pod that declares them is run all the same, with one
+// warning for each, in the containers' order, and none for a container that declares none.
+func TestEveryDeclaredProbeIsSaidNotToRun(t *testing.T) {
+	fakeaws.Isolate(t)
+	f := fakeaws.NewECS(t)
+	t.Setenv("AWS_ENDPOINT_URL", f.Server.URL)
+	cluster, err := fargate.NewCluster(context.Background(), &fargate.ClusterConfig{Region: fakeaws.Region, Name: "test",
+		Subnets: []string{fakeaws.Subnet}, SecurityGroups: []string{fakeaws.SecurityGroup}, PlatformVersion: "LATEST"})
+	assert.NilError(t, err)
+	p := &FargateProvider{cluster: cluster}
+	events := record.NewFakeRecorder(10)
+	p.UseEventRecorder(events)
+	probe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: "u2"}, Spec: corev1.PodSpec{
+		Containers: []corev1.Container{
+			{Name: "web", Image: "i", LivenessProbe: probe, ReadinessProbe: probe},
+			{Name: "plain", Image: "i"},
+			{Name: "slow", Image: "i", StartupProbe: probe},
+		}}}
+
+	assert.NilError(t, p.CreatePod(context.Background(), pod))
+
+	var recorded []string
+	for len(events.Events) > 0 {
+		recorded = append(recorded, <-events.Events)
+	}
+	const said = "Warning ProbeNotRun container "
+	const none = "is not run: the AWS Fargate provider runs no probes, so "
+	assert.Check(t, is.DeepEqual(recorded, []string{
+		said + `"web": livenessProbe ` + none + "the container is not restarted when it would fail it.",
+		said + `"web": readinessProbe ` + none + "the pod reads Ready as soon as its task runs.",
+		said + `"slow": startupProbe ` + none + "the container counts as started as soon as it runs.",
+	}))
+}
